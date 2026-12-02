@@ -1,9 +1,10 @@
-"""semseek: semantic code search that runs locally on your GPU.
+"""semseek: semantic search for code and documents (PDF, Word, PowerPoint, Excel), locally on your GPU.
 
     semseek where is the PIN validated          search the current repo (indexes or updates it if needed)
     semseek -C ~/src/other cash register close  search another directory
     semseek -f src/users.ts password reset      search inside one file (several hits from it)
     semseek -f src/admin user sign-up           search only inside that folder
+    semseek -f docs/manual.pdf refund policy    search inside a document
     semseek -n 10 --paths-only ...              more results, no preview
     semseek --index                             only (re)index the directory
 
@@ -22,15 +23,19 @@ from pathlib import Path
 
 import numpy as np
 
+from semseek.docs import chunk_units, describe, extract, is_document
+
 EMBEDDER = "Qwen/Qwen3-Embedding-0.6B"
 QUERY_INSTRUCTION = ("Instruct: Given a developer's question about a codebase, retrieve the code snippets "
-                     "that answer it\nQuery:")
+                     "or document passages that answer it\nQuery:")
 RERANKER = "Qwen/Qwen3-Reranker-0.6B"
-RERANK_INSTRUCTION = "Given a developer's question about a codebase, judge whether the code snippet answers it"
+RERANK_INSTRUCTION = ("Given a developer's question about a codebase, judge whether the code snippet or document "
+                      "passage answers it")
 RERANK_CANDIDATES = 40            # how many chunks go from vector search to the reranker
 LINES, OVERLAP = 40, 10           # target chunk size and overlap (when splitting), in lines
 MAX_LINES = 70                    # functions longer than this are split into windows
 MIN_CHARS = 40                    # chunks with fewer non-blank meaningful chars are dropped
+DOC_TARGET_CHARS, DOC_MAX_CHARS = 1_200, 2_000   # chunk size for documents (PDF, Word, PowerPoint, Excel)
 FORMAT = 1                        # bump to force a full reindex
 MAX_TOKENS = 512                  # per-chunk truncation
 TOKENS_PER_BATCH = 16_384         # GPU batch size in tokens (halved automatically if it hits the VRAM cap)
@@ -42,7 +47,7 @@ SKIP_DIRS = {".git", "node_modules", "dist", "build", ".venv", "venv", "__pycach
              "vendor", ".cache", "coverage", ".turbo", ".idea", ".vscode", "release", "generated"}
 SKIP_NAMES = {"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "uv.lock", "poetry.lock", "Cargo.lock",
               "composer.lock", "go.sum"}
-SKIP_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg", ".pdf", ".zip", ".gz", ".tar", ".db",
+SKIP_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg", ".zip", ".gz", ".tar", ".db",
             ".sqlite", ".woff", ".woff2", ".ttf", ".otf", ".mp3", ".mp4", ".wav", ".exe", ".dll", ".so",
             ".pyc", ".bin", ".safetensors", ".pt", ".npy", ".map", ".lock", ".min.js", ".min.css"}
 
@@ -162,11 +167,52 @@ def chunk_header(path: str, first: int, last: int) -> str:
     return f"// file: {path} (lines {first}-{last})\n"
 
 
-def chunk_text(root: Path, path: str, first: int, last: int) -> str:
+def load(path: Path, rel: str) -> tuple[str, list[tuple[int, int, str]]] | None:
+    """(content hash, chunks) of any supported file, or None if it cannot or should not be indexed."""
+    if is_document(rel):
+        units = extract(path)
+        if not units:
+            return None
+        sha = hashlib.sha1(path.read_bytes()).hexdigest()
+        chunks = []
+        for first, last in chunk_units(units, DOC_TARGET_CHARS, DOC_MAX_CHARS):
+            part = units[first - 1:last]
+            body = "\n".join(t for t, _ in part)
+            if len("".join(body.split())) >= MIN_CHARS:
+                header = f"// file: {rel} ({describe(part[0][1], part[-1][1])})\n"
+                chunks.append((first, last, header + body))
+        return sha, chunks
+    text = read_text(path)
+    if text is None:
+        return None
+    return hashlib.sha1(text.encode()).hexdigest(), chunk(rel, text)
+
+
+def chunk_lines(root: Path, path: str, first: int, last: int) -> list[tuple[str, str]]:
+    """The chunk as (label, text) pairs: line numbers for text files, page/slide/row/¶ for documents."""
     try:
-        body = "\n".join((root / path).read_text(errors="replace").splitlines()[first - 1:last])
+        if is_document(path):
+            units = extract(root / path) or []
+            return [(describe(w, w), t) for t, w in units[first - 1:last]]
+        lines = (root / path).read_text(errors="replace").splitlines()[first - 1:last]
+        return [(str(first + k), line) for k, line in enumerate(lines)]
     except OSError:
-        body = ""
+        return []
+
+
+def location(root: Path, path: str, first: int, last: int) -> str:
+    if is_document(path):
+        units = extract(root / path) or []
+        if first - 1 < len(units) and last - 1 < len(units):
+            return describe(units[first - 1][1], units[last - 1][1])
+        return "?"
+    return f"lines {first}-{last}"
+
+
+def chunk_text(root: Path, path: str, first: int, last: int) -> str:
+    body = "\n".join(t for _, t in chunk_lines(root, path, first, last))
+    if is_document(path):
+        return f"// file: {path} ({location(root, path, first, last)})\n{body}"
     return chunk_header(path, first, last) + body
 
 
@@ -297,14 +343,14 @@ def update_index(root: Path, get_embedder, verbose=True):
         if prev and prev["stamp"] == stamp:
             files[rel] = prev
             continue
-        text = read_text(p)
-        if text is None:
+        loaded = load(p, rel)
+        if loaded is None:
             continue
-        sha = hashlib.sha1(text.encode()).hexdigest()
+        sha, parts = loaded
         if prev and prev["sha"] == sha:
             files[rel] = {**prev, "stamp": stamp}
             continue
-        files[rel] = {"stamp": stamp, "sha": sha, "new": True, "chunks": chunk(rel, text)}
+        files[rel] = {"stamp": stamp, "sha": sha, "new": True, "chunks": parts}
 
     # reuse rows of unchanged files; collect new chunks to embed
     rows_by_file = {}
@@ -347,18 +393,25 @@ def update_index(root: Path, get_embedder, verbose=True):
 
 # ---------- search ----------
 
-def preview(root: Path, path: str, first: int, last: int, n=4) -> list[tuple[int, str]]:
-    """First n meaningful lines of the chunk (skipping blanks, imports and comments)."""
-    try:
-        lines = (root / path).read_text(errors="replace").splitlines()[first - 1:last]
-    except OSError:
-        return []
+def preview(root: Path, path: str, first: int, last: int, q=None, embedder=None, n=4) -> list[tuple[str, str]]:
+    """Lines to show under a result. Code: the first n meaningful lines (the chunk starts at a declaration).
+    Documents: chunks are long prose, so the n lines closest to the query, in document order."""
+    lines = chunk_lines(root, path, first, last)
+    if is_document(path):
+        if q is not None and embedder is not None and len(lines) > n:
+            sims = embedder.encode([t for _, t in lines]).astype(np.float32) @ q
+            keep = sorted(np.argsort(-sims)[:n])
+            lines = [lines[k] for k in keep]
+        out = []
+        for label, line in lines[:n]:
+            out.append(("" if out and out[-1][0] == label else label, line.strip()[:160]))
+        return [(label if label else "", line) for label, line in out]
     out = []
-    for k, line in enumerate(lines):
+    for label, line in lines:
         s = line.strip()
         if not s or s.startswith(("import ", "from ", "#!", "//", "/*", "*", "'use", '"use')) or s in "{}()[];":
             continue
-        out.append((first + k, line.rstrip()[:140]))
+        out.append((label, line.rstrip()[:140]))
         if len(out) >= n:
             break
     return out
@@ -406,11 +459,11 @@ def main():
     one_per_file = True
     if scope is not None and scope.is_file():
         # single file: chunk and embed it on the fly (few chunks, always fresh, no index needed)
-        text = read_text(scope)
-        if text is None:
-            sys.exit(f"[semseek] {scope}: binary, minified or larger than {MAX_BYTES // 1000} KB")
         root, path = Path.cwd(), str(scope)
-        parts = chunk(path, text)
+        loaded = load(scope, path)
+        if loaded is None:
+            sys.exit(f"[semseek] {scope}: unsupported, unreadable, binary, minified or too large")
+        parts = loaded[1]
         if not parts:
             sys.exit(f"[semseek] {scope}: nothing to search in")
         meta = {"chunks": [[path, first, last] for first, last, _ in parts]}
@@ -451,16 +504,20 @@ def main():
             break
 
     if a.json:
-        print(json.dumps([{"score": round(s, 3), "path": p, "lines": [f, l]} for s, p, f, l in results],
+        print(json.dumps([{"score": round(s, 3), "path": p, "location": location(root, p, f, l),
+                           **({} if is_document(p) else {"lines": [f, l]})} for s, p, f, l in results],
                          ensure_ascii=False, indent=1))
         return
     color = sys.stdout.isatty()
     B, D, R = ("\033[1;36m", "\033[2m", "\033[0m") if color else ("", "", "")
     for s, p, first, last in results:
-        print(f"{B}{p}:{first}{R}  {D}(lines {first}-{last}, {s:.3f}){R}")
+        where = location(root, p, first, last)
+        print(f"{B}{p}{'' if is_document(p) else f':{first}'}{R}  {D}({where}, {s:.3f}){R}")
         if not a.paths_only:
-            for num, line in preview(root, p, first, last):
-                print(f"  {D}{num:>5}{R}  {line}")
+            shown = preview(root, p, first, last, q, cache.get("e"))
+            width = max([5] + [len(label) for label, _ in shown])
+            for label, line in shown:
+                print(f"  {D}{label:>{width}}{R}  {line}")
             print()
 
 
